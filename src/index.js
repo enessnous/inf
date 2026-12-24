@@ -9,7 +9,7 @@ const chatId = (env) => env.TELEGRAM_CHAT_ID || CHAT_ID;
 const API = "https://api-gateway.hz.vestmarkets.com";
 // ids: API'deki olasi sembol adlari. /test ile dogrula.
 const SYMBOLS = [
-  { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [50, 160] },
+  { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [50, 150] },
 ];
 const TFS = [{ name: "1m", sec: 60 }];
 const LOT_MULT = { GOLD: 100, NASDAQ: 1, SP500: 1, BTC: 1, EURUSD: 100000 };
@@ -17,9 +17,44 @@ const LOT_MULT = { GOLD: 100, NASDAQ: 1, SP500: 1, BTC: 1, EURUSD: 100000 };
 const fmtTime = (t) => new Date(t).toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit", hour12: false });
 const emaNext = (prev, price, period) => { const k = 2 / (period + 1); return prev == null ? price : price * k + prev * (1 - k); };
 const pnl = (symbol, side, entry, extreme) => Math.round((side === "Long" ? extreme - entry : entry - extreme) * LOT_MULT[symbol]);
+// Son mumlardaki tepe/dipler: iki yanindaki 10 mumdan yuksek (dusuk) olan noktalar
+function findLevels(rows, price) {
+  const W = 10, MIN = 3; // MIN: seviyeler arasi en az 3$
+  const highs = [], lows = [];
+  for (let i = W; i < rows.length - W; i++) {
+    const near = rows.slice(i - W, i + W + 1);
+    if (rows[i].h >= Math.max(...near.map((r) => r.h))) highs.push(rows[i].h);
+    if (rows[i].l <= Math.min(...near.map((r) => r.l))) lows.push(rows[i].l);
+  }
+  const all = highs.concat(lows);
+  const pick = (list) => list.reduce((out, v) => {
+    if (out.length < 2 && Math.abs(v - (out.length ? out[out.length - 1] : price)) >= MIN) out.push(v);
+    return out;
+  }, []);
+  return {
+    res: pick(all.filter((v) => v > price).sort((a, b) => a - b)),
+    sup: pick(all.filter((v) => v < price).sort((a, b) => b - a)),
+  };
+}
+
+const TP_USD = 30, SL_USD = 12; // girise gore fiyat mesafesi ($)
+
+function plan(side, entry, { res, sup }) {
+  const k = side === "Long" ? 1 : -1;
+  const r = (v) => Math.round(v * 100) / 100;
+  return { res, sup, tp: r(entry + k * TP_USD), sl: r(entry - k * SL_USD), sonuc: null };
+}
+
+const fmtLv = (a) => (a && a.length ? a.map((v) => v.toFixed(1)).join(" | ") : "-");
+const lvText = (s) => {
+  if (!s.res || typeof s.tp !== "number") return "";
+  const durum = s.sonuc === "TP" ? "\n\n🏁 TP görüldü ✅" : s.sonuc === "SL" ? "\n\n🏁 SL oldu ❌" : "";
+  return `\n\n🔺 Direnç: ${fmtLv(s.res)}\n🔻 Destek: ${fmtLv(s.sup)}\n🛑 SL: ${s.sl.toFixed(1)}\n✅ TP: ${s.tp.toFixed(1)}${durum}`;
+};
+
 const msgText = (s) => {
   const d = SYMBOLS.find((x) => x.name === s.symbol);
-  return `🌐 ${d.display}\n⏰ ${fmtTime(s.t)} | ${s.side} | ${s.tf}\n🎯 Entry: ${s.entry} | ${s.side === "Long" ? "High" : "Low"}: ${s.extreme}\n💵 +$${s.highPnl.toLocaleString("tr-TR")} / Lot`;
+  return `🌐 ${d.display}\n⏰ ${fmtTime(s.t)} | ${s.side} | ${s.tf}\n🎯 Entry: ${s.entry} | ${s.side === "Long" ? "High" : "Low"}: ${s.extreme}\n💵 +$${s.highPnl.toLocaleString("tr-TR")} / Lot${lvText(s)}`;
 };
 
 async function tg(env, method, body) {
@@ -59,14 +94,14 @@ async function readEma(id, tf, [fast, slow], now) {
   const j = await getJson(`/v2/klines?symbol=${id}&interval=${tf.name}&limit=1000`);
   const current = Math.floor(now / 1000 / tf.sec);
   const rows = (j.data || j)
-    .map((r) => ({ t: Number(r[0]), c: parseFloat(r[4]) }))
+    .map((r) => ({ t: Number(r[0]), h: parseFloat(r[2]), l: parseFloat(r[3]), c: parseFloat(r[4]) }))
     .filter((r) => r.c > 0 && Math.floor(r.t / 1000 / tf.sec) < current) // sadece kapanan mumlar
     .sort((x, y) => x.t - y.t);
   if (rows.length < slow) throw new Error(`yetersiz mum: ${rows.length}`);
   let f = null, sl = null;
   for (const r of rows) { f = emaNext(f, r.c, fast); sl = emaNext(sl, r.c, slow); }
   const last = rows[rows.length - 1];
-  return { fast: f, slow: sl, n: rows.length, lastT: last.t, side: f > sl ? "Long" : "Short", fresh: Math.floor(last.t / 1000 / tf.sec) >= current - 1 };
+  return { rows, fast: f, slow: sl, n: rows.length, lastT: last.t, side: f > sl ? "Long" : "Short", fresh: Math.floor(last.t / 1000 / tf.sec) >= current - 1 };
 }
 
 export class Signal extends DurableObject {
@@ -115,11 +150,16 @@ export class Signal extends DurableObject {
         if (a) {
           a.extreme = a.side === "Long" ? Math.max(a.extreme, price) : Math.min(a.extreme, price);
           a.highPnl = Math.max(a.highPnl, pnl(s.name, a.side, a.entry, a.extreme));
+          if (a.sonuc === null) {
+            const k = a.side === "Long" ? 1 : -1;
+            if ((price - a.tp) * k >= 0) a.sonuc = "TP";
+            else if ((a.sl - price) * k >= 0) a.sonuc = "SL";
+          }
           // Telegram limiti icin ayni mesaj en fazla 3 sn'de bir duzenlenir
-          if (a.messageId && a.highPnl > a.sentPnl && now - a.lastEdit >= 3000) {
+          if (a.messageId && (a.highPnl > a.sentPnl || (a.sonuc && a.sonuc !== a.sentSonuc)) && now - a.lastEdit >= 3000) {
             a.lastEdit = now;
             const res = await tg(this.env, "editMessageText", { chat_id: chatId(this.env), message_id: a.messageId, text: msgText(a) });
-            if (res.ok) a.sentPnl = a.highPnl;
+            if (res.ok) { a.sentPnl = a.highPnl; a.sentSonuc = a.sonuc; }
           }
         }
 
@@ -128,7 +168,7 @@ export class Signal extends DurableObject {
             const e = await readEma(ids[s.name], tf, s.ema, now);
             let ok = true;
             if (st.trend && e.side !== st.trend) {
-              const sig = { symbol: s.name, side: e.side, tf: tf.name, entry: price, t: now, extreme: price, highPnl: 0, sentPnl: 0, lastEdit: now, messageId: null };
+              const sig = { symbol: s.name, side: e.side, tf: tf.name, entry: price, t: now, extreme: price, highPnl: 0, sentPnl: 0, lastEdit: now, messageId: null, ...plan(e.side, price, findLevels(e.rows, price)) };
               const sent = await tg(this.env, "sendMessage", { chat_id: chatId(this.env), text: msgText(sig) });
               ok = sent.ok;
               this.state.hata = ok ? null : `${fmtTime(now)} ${sent.description}`;
