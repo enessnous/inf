@@ -54,38 +54,19 @@ async function readPrices() {
   return { prices, ids, sample: list.slice(0, 2), all: list.map((t) => t.symbol) };
 }
 
-const MIN_GAP = 0.0002; // EMA'lar arasi en az %0,02 acilinca sinyal ver
-
-function closeBar(st, [fast, slow]) {
-  st.trend ??= st.prevDiff > 0 ? "Long" : "Short";
-  st.fast = emaNext(st.fast, st.close, fast);
-  st.slow = emaNext(st.slow, st.close, slow);
-  st.n++;
-  const diff = st.fast - st.slow;
-  st.prevDiff = diff;
-  if (Math.abs(diff) < st.close * MIN_GAP) return null;
-  const side = diff > 0 ? "Long" : "Short";
-  if (side === st.trend) return null;
-  st.trend = side;
-  return st.n > slow ? side : null;
-}
-
-// Gecmis mumlarla EMA'lari hazirla
-async function seed(id, tf, ema) {
-  const st = { bucket: null, close: null, fast: null, slow: null, prevDiff: null, n: 0, active: null };
-  try {
-    const j = await getJson(`/v2/klines?symbol=${id}&interval=${tf.name}&limit=1000`);
-    const rows = (j.data || j).slice().sort((a, b) => a[0] - b[0]);
-    for (const row of rows) {
-      const bucket = Math.floor(Number(row[0]) / 1000 / tf.sec);
-      if (st.bucket !== null && bucket !== st.bucket) closeBar(st, ema);
-      st.bucket = bucket;
-      st.close = parseFloat(row[4]);
-    }
-  } catch (e) {
-    console.log("gecmis mum alinamadi", id, tf.name, String(e));
-  }
-  return st;
+// Grafikle ayni olsun diye EMA her dakika Vest mumlarindan bastan hesaplanir
+async function readEma(id, tf, [fast, slow], now) {
+  const j = await getJson(`/v2/klines?symbol=${id}&interval=${tf.name}&limit=1000`);
+  const current = Math.floor(now / 1000 / tf.sec);
+  const rows = (j.data || j)
+    .map((r) => ({ t: Number(r[0]), c: parseFloat(r[4]) }))
+    .filter((r) => r.c > 0 && Math.floor(r.t / 1000 / tf.sec) < current) // sadece kapanan mumlar
+    .sort((x, y) => x.t - y.t);
+  if (rows.length < slow) throw new Error(`yetersiz mum: ${rows.length}`);
+  let f = null, sl = null;
+  for (const r of rows) { f = emaNext(f, r.c, fast); sl = emaNext(sl, r.c, slow); }
+  const last = rows[rows.length - 1];
+  return { fast: f, slow: sl, n: rows.length, lastT: last.t, side: f > sl ? "Long" : "Short", fresh: Math.floor(last.t / 1000 / tf.sec) >= current - 1 };
 }
 
 export class Signal extends DurableObject {
@@ -94,6 +75,21 @@ export class Signal extends DurableObject {
 
   async start() {
     if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + 1000);
+  }
+
+  async status() {
+    const state = this.state ?? (await this.ctx.storage.get("state3")) ?? {};
+    const saat = (t) => (t ? fmtTime(t) : null);
+    const out = { sonFiyatOkuma: saat(this.lastTick), telegramHatasi: state.hata ?? null, mumHatasi: state.mumHatasi ?? null };
+    for (const s of SYMBOLS) for (const tf of TFS) {
+      const st = state[`${s.name}:${tf.name}`];
+      if (!s.ema || !st) continue;
+      out[`${s.display} ${tf.name}`] = {
+        hizliEma: st.fast, yavasEma: st.slow, yon: st.trend, mumSayisi: st.n, sonMum: saat(st.lastT),
+        sonSinyal: st.active ? `${st.active.side} ${saat(st.active.t)}` : null,
+      };
+    }
+    return out;
   }
 
   async alarm() {
@@ -105,6 +101,7 @@ export class Signal extends DurableObject {
     this.state ??= (await this.ctx.storage.get("state3")) || {};
     const { prices, ids } = await readPrices();
     const now = Date.now();
+    this.lastTick = now;
     let changed = false;
 
     for (const s of SYMBOLS) {
@@ -112,9 +109,8 @@ export class Signal extends DurableObject {
       if (!price || !s.ema) continue; // sadece ema ayari olanlar sinyal verir
       for (const tf of TFS) {
         const key = `${s.name}:${tf.name}`;
-        const st = (this.state[key] ??= await seed(ids[s.name], tf, s.ema));
+        const st = (this.state[key] ??= { bucket: null, trend: null, active: null });
         const bucket = Math.floor(now / 1000 / tf.sec);
-
         const a = st.active;
         if (a) {
           a.extreme = a.side === "Long" ? Math.max(a.extreme, price) : Math.min(a.extreme, price);
@@ -127,18 +123,27 @@ export class Signal extends DurableObject {
           }
         }
 
-        if (st.bucket !== null && bucket > st.bucket) {
-          const side = closeBar(st, s.ema);
-          if (side) {
-            const sig = { symbol: s.name, side, tf: tf.name, entry: price, t: now, extreme: price, highPnl: 0, sentPnl: 0, lastEdit: now, messageId: null };
-            const sent = await tg(this.env, "sendMessage", { chat_id: chatId(this.env), text: msgText(sig) });
-            sig.messageId = sent.result?.message_id || null;
-            st.active = sig;
-            changed = true;
+        if (st.bucket !== bucket) {
+          try {
+            const e = await readEma(ids[s.name], tf, s.ema, now);
+            let ok = true;
+            if (st.trend && e.side !== st.trend) {
+              const sig = { symbol: s.name, side: e.side, tf: tf.name, entry: price, t: now, extreme: price, highPnl: 0, sentPnl: 0, lastEdit: now, messageId: null };
+              const sent = await tg(this.env, "sendMessage", { chat_id: chatId(this.env), text: msgText(sig) });
+              ok = sent.ok;
+              this.state.hata = ok ? null : `${fmtTime(now)} ${sent.description}`;
+              if (ok) { sig.messageId = sent.result?.message_id || null; st.active = sig; }
+              changed = true;
+            }
+            Object.assign(st, { fast: e.fast, slow: e.slow, n: e.n, lastT: e.lastT });
+            if (ok) st.trend = e.side; // gonderilemezse tekrar denenir
+            // son mum henuz gelmediyse dakikanin ilk 10 sn'sinde tekrar dene
+            if (ok && (e.fresh || now % (tf.sec * 1000) > 10000)) st.bucket = bucket;
+            this.state.mumHatasi = null;
+          } catch (e) {
+            this.state.mumHatasi = `${fmtTime(now)} ${e}`;
           }
         }
-        st.bucket = bucket;
-        st.close = price;
       }
     }
 
@@ -165,6 +170,7 @@ export default {
       const chats = u.result.map((x) => (x.message || x.channel_post || x.my_chat_member)?.chat).filter(Boolean);
       return Response.json([...new Map(chats.map((c) => [c.id, { id: c.id, title: c.title || c.first_name }])).values()]);
     }
+    if (path === "/durum") return Response.json(await stub(env).status());
     if (path === "/telegram-test") {
       return Response.json(await tg(env, "sendMessage", { chat_id: chatId(env), text: "SIGNAL test " + fmtTime(Date.now()) }));
     }
