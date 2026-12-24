@@ -9,11 +9,11 @@ const chatId = (env) => env.TELEGRAM_CHAT_ID || CHAT_ID;
 const API = "https://api-gateway.hz.vestmarkets.com";
 // ids: API'deki olasi sembol adlari. /test ile dogrula.
 const SYMBOLS = [
-  { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "GOLD" },
-  { name: "NASDAQ", ids: ["NAS100-PERP", "NAS100-USD-PERP", "NDX-USD-PERP"], display: "NASDAQ" },
+  { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [90, 265] },
+  { name: "NASDAQ", ids: ["NAS100-PERP", "NAS100-USD-PERP", "NDX-USD-PERP"], display: "Nasdaq", ema: [240, 400] },
   { name: "SP500", ids: ["SP500-PERP", "SP500-USD-PERP", "SPX-USD-PERP"], display: "S&P 500" },
-  { name: "BTC", ids: ["BTC-PERP", "BTC-USD-PERP"], display: "BITCOIN" },
-  { name: "EURUSD", ids: ["EUR-USD-PERP"], display: "EURO" },
+  { name: "BTC", ids: ["BTC-PERP", "BTC-USD-PERP"], display: "Bitcoin" },
+  { name: "EURUSD", ids: ["EUR-USD-PERP"], display: "Euro" },
 ];
 const TFS = [{ name: "1m", sec: 60 }, { name: "2h", sec: 7200 }];
 const LOT_MULT = { GOLD: 100, NASDAQ: 1, SP500: 1, BTC: 1, EURUSD: 100000 };
@@ -58,27 +58,31 @@ async function readPrices() {
   return { prices, ids, sample: list.slice(0, 2), all: list.map((t) => t.symbol) };
 }
 
-function closeBar(st) {
-  st.ema75 = emaNext(st.ema75, st.close, 75);
-  st.ema265 = emaNext(st.ema265, st.close, 265);
+const MIN_GAP = 0.0002; // EMA'lar arasi en az %0,02 acilinca sinyal ver
+
+function closeBar(st, [fast, slow]) {
+  st.trend ??= st.prevDiff > 0 ? "Long" : "Short";
+  st.fast = emaNext(st.fast, st.close, fast);
+  st.slow = emaNext(st.slow, st.close, slow);
   st.n++;
-  const diff = st.ema75 - st.ema265;
-  let side = null;
-  if (st.n > 265 && st.prevDiff <= 0 && diff > 0) side = "Long";
-  if (st.n > 265 && st.prevDiff >= 0 && diff < 0) side = "Short";
+  const diff = st.fast - st.slow;
   st.prevDiff = diff;
-  return side;
+  if (Math.abs(diff) < st.close * MIN_GAP) return null;
+  const side = diff > 0 ? "Long" : "Short";
+  if (side === st.trend) return null;
+  st.trend = side;
+  return st.n > slow ? side : null;
 }
 
 // Gecmis mumlarla EMA'lari hazirla
-async function seed(id, tf) {
-  const st = { bucket: null, close: null, ema75: null, ema265: null, prevDiff: null, n: 0, active: null };
+async function seed(id, tf, ema) {
+  const st = { bucket: null, close: null, fast: null, slow: null, prevDiff: null, n: 0, active: null };
   try {
     const j = await getJson(`/v2/klines?symbol=${id}&interval=${tf.name}&limit=1000`);
     const rows = (j.data || j).slice().sort((a, b) => a[0] - b[0]);
     for (const row of rows) {
       const bucket = Math.floor(Number(row[0]) / 1000 / tf.sec);
-      if (st.bucket !== null && bucket !== st.bucket) closeBar(st);
+      if (st.bucket !== null && bucket !== st.bucket) closeBar(st, ema);
       st.bucket = bucket;
       st.close = parseFloat(row[4]);
     }
@@ -102,17 +106,17 @@ export class Signal extends DurableObject {
   }
 
   async tick() {
-    this.state ??= (await this.ctx.storage.get("state")) || {};
+    this.state ??= (await this.ctx.storage.get("state2")) || {};
     const { prices, ids } = await readPrices();
     const now = Date.now();
     let changed = false;
 
     for (const s of SYMBOLS) {
       const price = prices[s.name];
-      if (!price) continue;
+      if (!price || !s.ema) continue; // sadece ema ayari olanlar sinyal verir
       for (const tf of TFS) {
         const key = `${s.name}:${tf.name}`;
-        const st = (this.state[key] ??= await seed(ids[s.name], tf));
+        const st = (this.state[key] ??= await seed(ids[s.name], tf, s.ema));
         const bucket = Math.floor(now / 1000 / tf.sec);
 
         const a = st.active;
@@ -128,7 +132,7 @@ export class Signal extends DurableObject {
         }
 
         if (st.bucket !== null && bucket > st.bucket) {
-          const side = closeBar(st);
+          const side = closeBar(st, s.ema);
           if (side) {
             const sig = { symbol: s.name, side, tf: tf.name, entry: price, t: now, extreme: price, highPnl: 0, sentPnl: 0, lastEdit: now, messageId: null };
             const sent = await tg(this.env, "sendMessage", { chat_id: chatId(this.env), text: msgText(sig) });
@@ -144,7 +148,7 @@ export class Signal extends DurableObject {
 
     // Ucretsiz plan yazma siniri icin dakikada bir kaydet
     if (changed || now - this.lastSave >= 60000) {
-      await this.ctx.storage.put("state", this.state);
+      await this.ctx.storage.put("state2", this.state);
       this.lastSave = now;
     }
   }
