@@ -9,9 +9,9 @@ const chatId = (env) => env.TELEGRAM_CHAT_ID || CHAT_ID;
 const API = "https://api-gateway.hz.vestmarkets.com";
 // ids: API'deki olasi sembol adlari. /test ile dogrula.
 const SYMBOLS = [
-    { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [50, 150] },
+  { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [50, 150] },
 ];
-const TFS = [{ name: "1m", sec: 60 }, { name: "2h", sec: 7200 }];
+const TFS = [{ name: "1m", sec: 60 }];
 const LOT_MULT = { GOLD: 100, NASDAQ: 1, SP500: 1, BTC: 1, EURUSD: 100000 };
 
 const fmtTime = (t) => new Date(t).toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit", hour12: false });
@@ -102,7 +102,7 @@ export class Signal extends DurableObject {
   }
 
   async tick() {
-    this.state ??= (await this.ctx.storage.get("state2")) || {};
+    this.state ??= (await this.ctx.storage.get("state3")) || {};
     const { prices, ids } = await readPrices();
     const now = Date.now();
     let changed = false;
@@ -144,7 +144,7 @@ export class Signal extends DurableObject {
 
     // Ucretsiz plan yazma siniri icin dakikada bir kaydet
     if (changed || now - this.lastSave >= 60000) {
-      await this.ctx.storage.put("state2", this.state);
+      await this.ctx.storage.put("state3", this.state);
       this.lastSave = now;
     }
   }
