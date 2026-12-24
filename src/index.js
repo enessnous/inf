@@ -9,7 +9,7 @@ const chatId = (env) => env.TELEGRAM_CHAT_ID || CHAT_ID;
 const API = "https://api-gateway.hz.vestmarkets.com";
 // ids: API'deki olasi sembol adlari. /test ile dogrula.
 const SYMBOLS = [
-  { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [100, 160] },
+  { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [110, 160] },
 ];
 const TFS = [{ name: "1m", sec: 60 }];
 const LOT_MULT = { GOLD: 100, NASDAQ: 1, SP500: 1, BTC: 1, EURUSD: 100000 };
@@ -53,9 +53,54 @@ const lvText = (s) => {
 };
 
 const msgText = (s) => {
-  const d = SYMBOLS.find((x) => x.name === s.symbol);
-  return `🌐 ${d.display}\n⏰ ${fmtTime(s.t)} | ${s.side} | ${s.tf}\n🎯 Entry: ${s.entry} | ${s.side === "Long" ? "High" : "Low"}: ${s.extreme}\n💵 +$${s.highPnl.toLocaleString("tr-TR")} / Lot${lvText(s)}`;
+  return `⏰ ${fmtTime(s.t)} | ${s.side} | ${s.tf}\n🎯 Entry: ${s.entry} | ${s.side === "Long" ? "High" : "Low"}: ${s.extreme}\n💵 +$${s.highPnl.toLocaleString("tr-TR")} / Lot${lvText(s)}`;
 };
+
+// Ozet ayarlari (Turkiye saati)
+const OZET_SAATI = 2; // gece 02:00, biten gunu ozetler (14:00 icin 14 yaz ve asagidaki "dun" hesabini degistir)
+const GUN_MS = 86400000;
+const trTarih = (t) => new Date(t + 3 * 3600000).toISOString().slice(0, 10); // Turkiye sabit UTC+3
+const trSaat = (t) => new Date(t + 3 * 3600000).getUTCHours();
+const gunBaslik = (t) => {
+  const f = (o) => new Date(t).toLocaleDateString("tr-TR", { timeZone: "Europe/Istanbul", ...o });
+  return `${f({ weekday: "long" })} - ${f({ day: "numeric", month: "long" })}`;
+};
+const para = (v) => v.toLocaleString("tr-TR");
+
+const tumIslemler = (state) => {
+  const acik = Object.values(state).map((v) => v?.active).filter(Boolean).map((a) => ({ ...a, acik: true }));
+  return [...(state.gecmis || []), ...acik].sort((a, b) => a.t - b.t);
+};
+
+// Telegram mesaj siniri 4096 karakter: uzun ozet parcalara bolunur
+function ozetMesajlari(islemler) {
+  if (!islemler.length) return [];
+  const bloklar = [];
+  let gun = null;
+  for (const i of islemler) {
+    const satir = `⏰ ${fmtTime(i.t)} | ${i.side}\n🎯 Entry: ${i.entry} | ${i.side === "Long" ? "High" : "Low"}: ${i.extreme}${i.acik ? " (Açık)" : ""}\n💵 +$${para(i.highPnl)} / Lot`;
+    const g = trTarih(i.t);
+    bloklar.push(g !== gun ? `${gunBaslik(i.t)}\n\n${satir}` : satir);
+    gun = g;
+  }
+  const toplam = islemler.reduce((n, i) => n + i.highPnl, 0);
+  // winrate: TP = kazanc, SL = kayip, ikisi de yoksa ters sinyaldeki fiyata bakilir
+  const biten = islemler.map((i) => i.kazandi ?? (i.sonuc ? i.sonuc === "TP" : null)).filter((v) => v !== null);
+  const kazanan = biten.filter(Boolean).length;
+  const wr = biten.length ? `%${Math.round((100 * kazanan) / biten.length)} (${kazanan}/${biten.length})` : "-";
+  bloklar.push(`🔢 Günün İşlemleri: ${islemler.length}\n🏆 Winrate: ${wr}\n💵 Genel Toplam: +$${para(toplam)}`);
+  return bloklar.reduce((out, b) => {
+    if (out.length && out[out.length - 1].length + b.length + 2 <= 4000) out[out.length - 1] += `\n\n${b}`;
+    else out.push(b);
+    return out;
+  }, []);
+}
+
+// /ozet-test icin ornek gun
+const ORNEK = "18 05:35 S 3716 3644 7200 1".split(",").map((r) => {
+  const [g, saat, y, entry, extreme, highPnl, k] = r.split(" ");
+  return { t: Date.parse(`2026-12-${g}T${saat}:00+03:00`), side: y === "L" ? "Long" : "Short", entry: +entry, extreme: +extreme, highPnl: +highPnl, kazandi: k === "1" };
+});
 
 async function tg(env, method, body) {
   try {
@@ -104,6 +149,27 @@ async function readEma(id, tf, [fast, slow], now) {
   return { rows, fast: f, slow: sl, n: rows.length, lastT: last.t, side: f > sl ? "Long" : "Short", fresh: Math.floor(last.t / 1000 / tf.sec) >= current - 1 };
 }
 
+// Kesisimden sonra fiyat X$ sinyal yonunde giderse giris; cikis TP, SL veya ters kesisim
+function backtest(rows, [fast, slow], x) {
+  let f = null, y = null, yon = null, bekle = null, poz = null, n = 0, kazanan = 0, net = 0;
+  const kapat = (puan) => { n++; net += puan; if (puan > 0) kazanan++; poz = null; };
+  rows.forEach((r, i) => {
+    f = emaNext(f, r.c, fast); y = emaNext(y, r.c, slow);
+    if (poz) { // ayni mumda ikisi de varsa once SL sayilir
+      if ((poz.k > 0 ? poz.giris - r.l : r.h - poz.giris) >= SL_USD) kapat(-SL_USD);
+      else if ((poz.k > 0 ? r.h - poz.giris : poz.giris - r.l) >= TP_USD) kapat(TP_USD);
+    }
+    const yeni = f > y ? 1 : -1;
+    if (i >= slow * 2 && yon !== null && yeni !== yon) { // ilk mumlar EMA isinmasi
+      if (poz) kapat((r.c - poz.giris) * poz.k);
+      bekle = { k: yeni, hedef: r.c + yeni * x };
+    }
+    yon = yeni;
+    if (bekle && ((bekle.k > 0 ? r.h : r.l) - bekle.hedef) * bekle.k >= 0) { poz = { k: bekle.k, giris: bekle.hedef }; bekle = null; }
+  });
+  return `${x}$ bekle: ${n} islem | winrate ${n ? "%" + Math.round((100 * kazanan) / n) : "-"} | net ${net.toFixed(1)} puan`;
+}
+
 export class Signal extends DurableObject {
   state = null;
   lastSave = 0;
@@ -113,7 +179,7 @@ export class Signal extends DurableObject {
   }
 
   async status() {
-    const state = this.state ?? (await this.ctx.storage.get("state3")) ?? {};
+    const state = this.state ?? (await this.ctx.storage.get("state4")) ?? {};
     const saat = (t) => (t ? fmtTime(t) : null);
     const out = { sonFiyatOkuma: saat(this.lastTick), telegramHatasi: state.hata ?? null, mumHatasi: state.mumHatasi ?? null };
     for (const s of SYMBOLS) for (const tf of TFS) {
@@ -127,13 +193,40 @@ export class Signal extends DurableObject {
     return out;
   }
 
+  // Gondermeden onizleme: bugunun ozeti
+  async onizle() {
+    const state = this.state ?? (await this.ctx.storage.get("state4")) ?? {};
+    const bugun = trTarih(Date.now());
+    return ozetMesajlari(tumIslemler(state).filter((i) => trTarih(i.t) === bugun)).join("\n\n") || "Henuz islem yok.";
+  }
+
+  async ozet(now) {
+    const st = this.state;
+    const bugun = trTarih(now);
+    if (trSaat(now) >= OZET_SAATI && st.ozetGun !== bugun) {
+      const dun = trTarih(now - GUN_MS);
+      const kuyruk = ozetMesajlari(tumIslemler(st).filter((i) => trTarih(i.t) === dun));
+      st.kuyruk = [...(st.kuyruk || []), ...kuyruk];
+      st.ozetGun = bugun;
+      await this.ctx.storage.put("state4", st);
+    }
+    // sirayla gonder; hata olursa 10 sn sonra tekrar dene
+    if (st.kuyruk?.length && now - (this.sonDeneme || 0) >= 10000) {
+      this.sonDeneme = now;
+      const r = await tg(this.env, "sendMessage", { chat_id: chatId(this.env), text: st.kuyruk[0], parse_mode: "HTML" });
+      if (r.ok) { st.kuyruk.shift(); await this.ctx.storage.put("state4", st); }
+      else st.hata = `${fmtTime(now)} ${r.description}`;
+    }
+  }
+
   async alarm() {
     await this.ctx.storage.setAlarm(Date.now() + 1000); // sonraki saniye
     try { await this.tick(); } catch (e) { console.log("tick hatasi", String(e)); }
   }
 
   async tick() {
-    this.state ??= (await this.ctx.storage.get("state3")) || {};
+    this.state ??= (await this.ctx.storage.get("state4")) || {};
+    await this.ozet(Date.now());
     const { prices, ids } = await readPrices();
     const now = Date.now();
     this.lastTick = now;
@@ -146,6 +239,8 @@ export class Signal extends DurableObject {
         const key = `${s.name}:${tf.name}`;
         const st = (this.state[key] ??= { bucket: null, trend: null, active: null });
         const bucket = Math.floor(now / 1000 / tf.sec);
+        const ayar = s.ema.join("/");
+        if (st.ayar !== ayar) Object.assign(st, { ayar, trend: null, bucket: null }); // EMA degisince yanlis sinyal gelmesin
         const a = st.active;
         if (a) {
           a.extreme = a.side === "Long" ? Math.max(a.extreme, price) : Math.min(a.extreme, price);
@@ -172,7 +267,12 @@ export class Signal extends DurableObject {
               const sent = await tg(this.env, "sendMessage", { chat_id: chatId(this.env), text: msgText(sig) });
               ok = sent.ok;
               this.state.hata = ok ? null : `${fmtTime(now)} ${sent.description}`;
-              if (ok) { sig.messageId = sent.result?.message_id || null; st.active = sig; }
+              if (ok) {
+                sig.messageId = sent.result?.message_id || null;
+                const e0 = st.active; // kapanan islemi gecmise ekle (14 gun saklanir)
+                if (e0) this.state.gecmis = [...(this.state.gecmis || []), { t: e0.t, side: e0.side, entry: e0.entry, extreme: e0.extreme, highPnl: e0.highPnl, kazandi: e0.sonuc ? e0.sonuc === "TP" : (price - e0.entry) * (e0.side === "Long" ? 1 : -1) > 0 }].filter((i) => now - i.t < 14 * GUN_MS);
+                st.active = sig;
+              }
               changed = true;
             }
             Object.assign(st, { fast: e.fast, slow: e.slow, n: e.n, lastT: e.lastT });
@@ -189,7 +289,7 @@ export class Signal extends DurableObject {
 
     // Ucretsiz plan yazma siniri icin dakikada bir kaydet
     if (changed || now - this.lastSave >= 60000) {
-      await this.ctx.storage.put("state3", this.state);
+      await this.ctx.storage.put("state4", this.state);
       this.lastSave = now;
     }
   }
@@ -211,6 +311,21 @@ export default {
       return Response.json([...new Map(chats.map((c) => [c.id, { id: c.id, title: c.title || c.first_name }])).values()]);
     }
     if (path === "/durum") return Response.json(await stub(env).status());
+    if (path === "/ozet") return new Response(await stub(env).onizle(), { headers: { "content-type": "text/plain; charset=utf-8" } });
+    if (path === "/backtest") {
+      try {
+        const { ids } = await readPrices();
+        const s = SYMBOLS[0];
+        const { rows } = await readEma(ids[s.name], TFS[0], s.ema, Date.now());
+        const out = [`Son ${rows.length} mum (spread/komisyon yok)`, ...[[50, 160], [110, 160]].flatMap((ema) => [`\nEMA ${ema.join("/")}`, ...[0, 2, 3, 5, 8, 10].map((x) => backtest(rows, ema, x))])];
+        return new Response(out.join("\n"), { headers: { "content-type": "text/plain; charset=utf-8" } });
+      } catch (e) { return new Response(String(e), { status: 502 }); }
+    }
+    if (path === "/ozet-test") {
+      const sonuc = [];
+      for (const m of ozetMesajlari(ORNEK)) sonuc.push(await tg(env, "sendMessage", { chat_id: chatId(env), text: "ÖRNEK\n\n" + m, parse_mode: "HTML" }));
+      return Response.json(sonuc);
+    }
     if (path === "/telegram-test") {
       return Response.json(await tg(env, "sendMessage", { chat_id: chatId(env), text: "SIGNAL test " + fmtTime(Date.now()) }));
     }
