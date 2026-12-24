@@ -9,11 +9,7 @@ const chatId = (env) => env.TELEGRAM_CHAT_ID || CHAT_ID;
 const API = "https://api-gateway.hz.vestmarkets.com";
 // ids: API'deki olasi sembol adlari. /test ile dogrula.
 const SYMBOLS = [
-  { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [90, 265] },
-  { name: "NASDAQ", ids: ["NAS100-PERP", "NAS100-USD-PERP", "NDX-USD-PERP"], display: "Nasdaq", ema: [240, 400] },
-  { name: "SP500", ids: ["SP500-PERP", "SP500-USD-PERP", "SPX-USD-PERP"], display: "S&P 500" },
-  { name: "BTC", ids: ["BTC-PERP", "BTC-USD-PERP"], display: "Bitcoin" },
-  { name: "EURUSD", ids: ["EUR-USD-PERP"], display: "Euro" },
+    { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [50, 150] },
 ];
 const TFS = [{ name: "1m", sec: 60 }, { name: "2h", sec: 7200 }];
 const LOT_MULT = { GOLD: 100, NASDAQ: 1, SP500: 1, BTC: 1, EURUSD: 100000 };
