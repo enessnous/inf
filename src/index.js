@@ -11,7 +11,7 @@ const API = "https://api-gateway.hz.vestmarkets.com";
 const SYMBOLS = [
   { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [110, 160] },
 ];
-const TFS = [{ name: "1m", sec: 60 }];
+const TFS = [{ name: "1m", sec: 60 }, { name: "1h", sec: 3600, ema: [50, 150] }]; // ema yoksa sembolunki (110/160)
 const LOT_MULT = { GOLD: 100, NASDAQ: 1, SP500: 1, BTC: 1, EURUSD: 100000 };
 
 const fmtTime = (t) => new Date(t).toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit", hour12: false });
@@ -78,7 +78,7 @@ function ozetMesajlari(islemler) {
   const bloklar = [];
   let gun = null;
   for (const i of islemler) {
-    const satir = `⏰ ${fmtTime(i.t)} | ${i.side}\n🎯 Entry: ${i.entry} | ${i.side === "Long" ? "High" : "Low"}: ${i.extreme}${i.acik ? " (Açık)" : ""}\n💵 +$${para(i.highPnl)} / Lot`;
+    const satir = `⏰ ${fmtTime(i.t)} | ${i.side} | ${i.tf || "1m"}\n🎯 Entry: ${i.entry} | ${i.side === "Long" ? "High" : "Low"}: ${i.extreme}${i.acik ? " (Açık)" : ""}\n💵 +$${para(i.highPnl)} / Lot`;
     const g = trTarih(i.t);
     bloklar.push(g !== gun ? `${gunBaslik(i.t)}\n\n${satir}` : satir);
     gun = g;
@@ -170,6 +170,28 @@ function backtest(rows, [fast, slow], x) {
   return `${x}$ bekle: ${n} islem | winrate ${n ? "%" + Math.round((100 * kazanan) / n) : "-"} | net ${net.toFixed(1)} puan`;
 }
 
+// /grafik: fiyat, iki EMA, BUY (yesil) ve SELL (kirmizi) ucgenleri
+function grafik(rows, [fast, slow]) {
+  let f = null, y = null;
+  const tum = rows.map((r) => ({ t: r.t, c: r.c, f: (f = emaNext(f, r.c, fast)), y: (y = emaNext(y, r.c, slow)) }));
+  const bas = Math.min(slow, tum.length - 2), d = tum.slice(bas); // EMA isinma mumlari cizilmez
+  const G = 1400, Y = 520, vals = d.flatMap((p) => [p.c, p.f, p.y]);
+  const min = Math.min(...vals) - 2, max = Math.max(...vals) + 2;
+  const X = (i) => 10 + (i * (G - 80)) / (d.length - 1), Yk = (v) => 20 + ((max - v) * (Y - 60)) / (max - min);
+  const cizgi = (k, renk, w) => `<polyline fill="none" stroke="${renk}" stroke-width="${w}" points="${d.map((p, i) => `${X(i).toFixed(1)},${Yk(p[k]).toFixed(1)}`).join(" ")}"/>`;
+  const isaret = d.map((p, i) => {
+    const once = tum[bas + i - 1];
+    if (!once || p.f > p.y === once.f > once.y) return "";
+    const al = p.f > p.y, x = X(i), yy = Yk(p.c) + (al ? 22 : -22), k = al ? -1 : 1;
+    return `<path fill="${al ? "#16a34a" : "#dc2626"}" d="M${x},${yy + k * 11}L${x - 10},${yy - k * 7}L${x + 10},${yy - k * 7}Z"/><text x="${x}" y="${yy + (al ? 22 : -14)}" text-anchor="middle" fill="${al ? "#16a34a" : "#dc2626"}">${al ? "BUY" : "SELL"} ${p.c}</text>`;
+  }).join("");
+  const eksen = [0, 1, 2, 3, 4].map((n) => {
+    const v = min + ((max - min) * n) / 4, i = Math.round(((d.length - 1) * n) / 4);
+    return `<line x1="10" x2="${G - 70}" y1="${Yk(v)}" y2="${Yk(v)}" stroke="#ddd"/><text x="${G - 62}" y="${Yk(v) + 4}">${v.toFixed(1)}</text><text x="${X(i)}" y="${Y - 8}" text-anchor="${n === 0 ? "start" : n === 4 ? "end" : "middle"}">${fmtTime(d[i].t)}</text>`;
+  }).join("");
+  return `<!doctype html><meta charset="utf-8"><title>Gold</title><body style="margin:0;background:#fff"><svg viewBox="0 0 ${G} ${Y}" width="100%" font-family="sans-serif" font-size="13">${eksen}${cizgi("c", "#999", 1)}${cizgi("f", "#f97316", 2)}${cizgi("y", "#2563eb", 2)}${isaret}<text x="12" y="16">Gold 1m | EMA ${fast} (turuncu) / ${slow} (mavi)</text></svg>`;
+}
+
 export class Signal extends DurableObject {
   state = null;
   lastSave = 0;
@@ -239,7 +261,8 @@ export class Signal extends DurableObject {
         const key = `${s.name}:${tf.name}`;
         const st = (this.state[key] ??= { bucket: null, trend: null, active: null });
         const bucket = Math.floor(now / 1000 / tf.sec);
-        const ayar = s.ema.join("/");
+        const ema = tf.ema || s.ema;
+        const ayar = ema.join("/");
         if (st.ayar !== ayar) Object.assign(st, { ayar, trend: null, bucket: null }); // EMA degisince yanlis sinyal gelmesin
         const a = st.active;
         if (a) {
@@ -260,7 +283,7 @@ export class Signal extends DurableObject {
 
         if (st.bucket !== bucket) {
           try {
-            const e = await readEma(ids[s.name], tf, s.ema, now);
+            const e = await readEma(ids[s.name], tf, ema, now);
             let ok = true;
             if (st.trend && e.side !== st.trend) {
               const sig = { symbol: s.name, side: e.side, tf: tf.name, entry: price, t: now, extreme: price, highPnl: 0, sentPnl: 0, lastEdit: now, messageId: null, ...plan(e.side, price, findLevels(e.rows, price)) };
@@ -270,7 +293,7 @@ export class Signal extends DurableObject {
               if (ok) {
                 sig.messageId = sent.result?.message_id || null;
                 const e0 = st.active; // kapanan islemi gecmise ekle (14 gun saklanir)
-                if (e0) this.state.gecmis = [...(this.state.gecmis || []), { t: e0.t, side: e0.side, entry: e0.entry, extreme: e0.extreme, highPnl: e0.highPnl, kazandi: e0.sonuc ? e0.sonuc === "TP" : (price - e0.entry) * (e0.side === "Long" ? 1 : -1) > 0 }].filter((i) => now - i.t < 14 * GUN_MS);
+                if (e0) this.state.gecmis = [...(this.state.gecmis || []), { t: e0.t, tf: e0.tf, side: e0.side, entry: e0.entry, extreme: e0.extreme, highPnl: e0.highPnl, kazandi: e0.sonuc ? e0.sonuc === "TP" : (price - e0.entry) * (e0.side === "Long" ? 1 : -1) > 0 }].filter((i) => now - i.t < 14 * GUN_MS);
                 st.active = sig;
               }
               changed = true;
@@ -281,7 +304,7 @@ export class Signal extends DurableObject {
             if (ok && (e.fresh || now % (tf.sec * 1000) > 10000)) st.bucket = bucket;
             this.state.mumHatasi = null;
           } catch (e) {
-            this.state.mumHatasi = `${fmtTime(now)} ${e}`;
+            this.state.mumHatasi = `${fmtTime(now)} ${tf.name} ${e}`;
           }
         }
       }
@@ -317,7 +340,7 @@ export default {
         const { ids } = await readPrices();
         const s = SYMBOLS[0];
         const { rows } = await readEma(ids[s.name], TFS[0], s.ema, Date.now());
-        const out = [`Son ${rows.length} mum (spread/komisyon yok)`, ...[[50, 160], [110, 160]].flatMap((ema) => [`\nEMA ${ema.join("/")}`, ...[0, 2, 3, 5, 8, 10].map((x) => backtest(rows, ema, x))])];
+        const out = [`Son ${rows.length} mum (spread/komisyon yok)`, ...[[50, 160], [110, 160], [110, 260]].flatMap((ema) => [`\nEMA ${ema.join("/")}`, ...[0, 2, 3, 5, 8, 10].map((x) => backtest(rows, ema, x))])];
         return new Response(out.join("\n"), { headers: { "content-type": "text/plain; charset=utf-8" } });
       } catch (e) { return new Response(String(e), { status: 502 }); }
     }
@@ -325,6 +348,16 @@ export default {
       const sonuc = [];
       for (const m of ozetMesajlari(ORNEK)) sonuc.push(await tg(env, "sendMessage", { chat_id: chatId(env), text: "ÖRNEK\n\n" + m, parse_mode: "HTML" }));
       return Response.json(sonuc);
+    }
+    if (path === "/grafik") {
+      try {
+        const { ids } = await readPrices();
+        const s = SYMBOLS[0];
+        const q = new URL(req.url).searchParams.get("ema")?.split(",").map(Number);
+        const ema = q?.length === 2 && q.every((n) => n > 1 && n <= 500) ? q : s.ema;
+        const { rows } = await readEma(ids[s.name], TFS[0], ema, Date.now());
+        return new Response(grafik(rows, ema), { headers: { "content-type": "text/html; charset=utf-8" } });
+      } catch (e) { return new Response(String(e), { status: 502 }); }
     }
     if (path === "/telegram-test") {
       return Response.json(await tg(env, "sendMessage", { chat_id: chatId(env), text: "SIGNAL test " + fmtTime(Date.now()) }));
