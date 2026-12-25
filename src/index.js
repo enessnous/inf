@@ -1,63 +1,37 @@
 import { DurableObject } from "cloudflare:workers";
 
-// Telegram ayarlari (bu dosyayi kimseyle paylasma)
-const BOT_TOKEN = "8990171649:AAHVp2HSon6QxfwRaCWFyGT2zcsIYjN3rkY";
-const CHAT_ID = "-1005864149791";
-const token = (env) => env.TELEGRAM_BOT_TOKEN || BOT_TOKEN;
-const chatId = (env) => env.TELEGRAM_CHAT_ID || CHAT_ID;
+// Telegram ayarlari: wrangler secret ile tanimlanmali
+const token = (env) => env.TELEGRAM_BOT_TOKEN;
+const chatId = (env) => env.TELEGRAM_CHAT_ID;
 
 const API = "https://api-gateway.hz.vestmarkets.com";
-// ids: API'deki olasi sembol adlari. /test ile dogrula.
+const PRICE_MS = 3000; // fiyat en fazla bu aralikla cekilir
+const TREND_FILTER = true; // 1 saatlik EMA yonu ile ayni yondeki 1 dakikalik sinyaller gonderilir
 const SYMBOLS = [
   { name: "GOLD", ids: ["GC-PERP", "GOLD-PERP", "GOLD-USD-PERP", "XAU-USD-PERP"], display: "Gold", ema: [110, 160] },
 ];
-const TFS = [{ name: "1m", sec: 60 }, { name: "1h", sec: 3600, ema: [50, 150] }]; // ema yoksa sembolunki (110/160)
+// 1h once islenir ki 1m sinyali guncel saatlik yonu gorsun
+const TFS = [{ name: "1h", sec: 3600, ema: [50, 150] }, { name: "1m", sec: 60 }];
 const LOT_MULT = { GOLD: 100, NASDAQ: 1, SP500: 1, BTC: 1, EURUSD: 100000 };
 
 const fmtTime = (t) => new Date(t).toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit", hour12: false });
 const emaNext = (prev, price, period) => { const k = 2 / (period + 1); return prev == null ? price : price * k + prev * (1 - k); };
 const pnl = (symbol, side, entry, extreme) => Math.round((side === "Long" ? extreme - entry : entry - extreme) * LOT_MULT[symbol]);
-// Son mumlardaki tepe/dipler: iki yanindaki 10 mumdan yuksek (dusuk) olan noktalar
-function findLevels(rows, price) {
-  const W = 10, MIN = 3; // MIN: seviyeler arasi en az 3$
-  const highs = [], lows = [];
-  for (let i = W; i < rows.length - W; i++) {
-    const near = rows.slice(i - W, i + W + 1);
-    if (rows[i].h >= Math.max(...near.map((r) => r.h))) highs.push(rows[i].h);
-    if (rows[i].l <= Math.min(...near.map((r) => r.l))) lows.push(rows[i].l);
-  }
-  const all = highs.concat(lows);
-  const pick = (list) => list.reduce((out, v) => {
-    if (out.length < 2 && Math.abs(v - (out.length ? out[out.length - 1] : price)) >= MIN) out.push(v);
-    return out;
-  }, []);
-  return {
-    res: pick(all.filter((v) => v > price).sort((a, b) => a - b)),
-    sup: pick(all.filter((v) => v < price).sort((a, b) => b - a)),
-  };
-}
 
 const TP_USD = 30, SL_USD = 12; // girise gore fiyat mesafesi ($)
 
-function plan(side, entry, { res, sup }) {
+// TP ve SL takip icin hesaplanir, mesajda gosterilmez
+function plan(side, entry) {
   const k = side === "Long" ? 1 : -1;
   const r = (v) => Math.round(v * 100) / 100;
-  return { res, sup, tp: r(entry + k * TP_USD), sl: r(entry - k * SL_USD), sonuc: null };
+  return { tp: r(entry + k * TP_USD), sl: r(entry - k * SL_USD), sonuc: null };
 }
 
-const fmtLv = (a) => (a && a.length ? a.map((v) => v.toFixed(1)).join(" | ") : "-");
-const lvText = (s) => {
-  if (!s.res || typeof s.tp !== "number") return "";
-  const durum = s.sonuc === "TP" ? "\n\n🏁 TP görüldü ✅" : s.sonuc === "SL" ? "\n\n🏁 SL oldu ❌" : "";
-  return `\n\n🔺 Direnç: ${fmtLv(s.res)}\n🔻 Destek: ${fmtLv(s.sup)}\n🛑 SL: ${s.sl.toFixed(1)}\n✅ TP: ${s.tp.toFixed(1)}${durum}`;
-};
-
-const msgText = (s) => {
-  return `⏰ ${fmtTime(s.t)} | ${s.side} | ${s.tf}\n🎯 Entry: ${s.entry} | ${s.side === "Long" ? "High" : "Low"}: ${s.extreme}\n💵 +$${s.highPnl.toLocaleString("tr-TR")} / Lot${lvText(s)}`;
-};
+const msgText = (s) =>
+  `⏰ ${fmtTime(s.t)} | ${s.side} | ${s.tf}\n🎯 Entry: ${s.entry} | ${s.side === "Long" ? "High" : "Low"}: ${s.extreme}\n💵 +$${s.highPnl.toLocaleString("tr-TR")} / Lot`;
 
 // Ozet ayarlari (Turkiye saati)
-const OZET_SAATI = 2; // gece 02:00, biten gunu ozetler (14:00 icin 14 yaz ve asagidaki "dun" hesabini degistir)
+const OZET_SAATI = 2; // gece 02:00, biten gunu ozetler
 const GUN_MS = 86400000;
 const trTarih = (t) => new Date(t + 3 * 3600000).toISOString().slice(0, 10); // Turkiye sabit UTC+3
 const trSaat = (t) => new Date(t + 3 * 3600000).getUTCHours();
@@ -84,7 +58,6 @@ function ozetMesajlari(islemler) {
     gun = g;
   }
   const toplam = islemler.reduce((n, i) => n + i.highPnl, 0);
-  // winrate: TP = kazanc, SL = kayip, ikisi de yoksa ters sinyaldeki fiyata bakilir
   const biten = islemler.map((i) => i.kazandi ?? (i.sonuc ? i.sonuc === "TP" : null)).filter((v) => v !== null);
   const kazanan = biten.filter(Boolean).length;
   const wr = biten.length ? `%${Math.round((100 * kazanan) / biten.length)} (${kazanan}/${biten.length})` : "-";
@@ -134,13 +107,13 @@ async function readPrices() {
   return { prices, ids, sample: list.slice(0, 2), all: list.map((t) => t.symbol) };
 }
 
-// Grafikle ayni olsun diye EMA her dakika Vest mumlarindan bastan hesaplanir
+// Grafikle ayni olsun diye EMA her mum acilisinda Vest mumlarindan bastan hesaplanir
 async function readEma(id, tf, [fast, slow], now) {
   const j = await getJson(`/v2/klines?symbol=${id}&interval=${tf.name}&limit=1000`);
   const current = Math.floor(now / 1000 / tf.sec);
   const rows = (j.data || j)
     .map((r) => ({ t: Number(r[0]), h: parseFloat(r[2]), l: parseFloat(r[3]), c: parseFloat(r[4]) }))
-    .filter((r) => r.c > 0 && Math.floor(r.t / 1000 / tf.sec) < current) // sadece kapanan mumlar
+    .filter((r) => r.c > 0 && Math.floor(r.t / 1000 / tf.sec) < current)
     .sort((x, y) => x.t - y.t);
   if (rows.length < slow) throw new Error(`yetersiz mum: ${rows.length}`);
   let f = null, sl = null;
@@ -155,12 +128,12 @@ function backtest(rows, [fast, slow], x) {
   const kapat = (puan) => { n++; net += puan; if (puan > 0) kazanan++; poz = null; };
   rows.forEach((r, i) => {
     f = emaNext(f, r.c, fast); y = emaNext(y, r.c, slow);
-    if (poz) { // ayni mumda ikisi de varsa once SL sayilir
+    if (poz) {
       if ((poz.k > 0 ? poz.giris - r.l : r.h - poz.giris) >= SL_USD) kapat(-SL_USD);
       else if ((poz.k > 0 ? r.h - poz.giris : poz.giris - r.l) >= TP_USD) kapat(TP_USD);
     }
     const yeni = f > y ? 1 : -1;
-    if (i >= slow * 2 && yon !== null && yeni !== yon) { // ilk mumlar EMA isinmasi
+    if (i >= slow * 2 && yon !== null && yeni !== yon) {
       if (poz) kapat((r.c - poz.giris) * poz.k);
       bekle = { k: yeni, hedef: r.c + yeni * x };
     }
@@ -174,7 +147,7 @@ function backtest(rows, [fast, slow], x) {
 function grafik(rows, [fast, slow]) {
   let f = null, y = null;
   const tum = rows.map((r) => ({ t: r.t, c: r.c, f: (f = emaNext(f, r.c, fast)), y: (y = emaNext(y, r.c, slow)) }));
-  const bas = Math.min(slow, tum.length - 2), d = tum.slice(bas); // EMA isinma mumlari cizilmez
+  const bas = Math.min(slow, tum.length - 2), d = tum.slice(bas);
   const G = 1400, Y = 520, vals = d.flatMap((p) => [p.c, p.f, p.y]);
   const min = Math.min(...vals) - 2, max = Math.max(...vals) + 2;
   const X = (i) => 10 + (i * (G - 80)) / (d.length - 1), Yk = (v) => 20 + ((max - v) * (Y - 60)) / (max - min);
@@ -195,6 +168,9 @@ function grafik(rows, [fast, slow]) {
 export class Signal extends DurableObject {
   state = null;
   lastSave = 0;
+  prices = null;
+  ids = null;
+  lastPriceAt = 0;
 
   async start() {
     if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + 1000);
@@ -206,16 +182,15 @@ export class Signal extends DurableObject {
     const out = { sonFiyatOkuma: saat(this.lastTick), telegramHatasi: state.hata ?? null, mumHatasi: state.mumHatasi ?? null };
     for (const s of SYMBOLS) for (const tf of TFS) {
       const st = state[`${s.name}:${tf.name}`];
-      if (!s.ema || !st) continue;
+      if (!st) continue;
       out[`${s.display} ${tf.name}`] = {
-        hizliEma: st.fast, yavasEma: st.slow, yon: st.trend, mumSayisi: st.n, sonMum: saat(st.lastT),
+        hizliEma: st.fast, yavasEma: st.slow, yon: st.cur, sinyalYonu: st.trend, mumSayisi: st.n, sonMum: saat(st.lastT),
         sonSinyal: st.active ? `${st.active.side} ${saat(st.active.t)}` : null,
       };
     }
     return out;
   }
 
-  // Gondermeden onizleme: bugunun ozeti
   async onizle() {
     const state = this.state ?? (await this.ctx.storage.get("state4")) ?? {};
     const bugun = trTarih(Date.now());
@@ -232,7 +207,6 @@ export class Signal extends DurableObject {
       st.ozetGun = bugun;
       await this.ctx.storage.put("state4", st);
     }
-    // sirayla gonder; hata olursa 10 sn sonra tekrar dene
     if (st.kuyruk?.length && now - (this.sonDeneme || 0) >= 10000) {
       this.sonDeneme = now;
       const r = await tg(this.env, "sendMessage", { chat_id: chatId(this.env), text: st.kuyruk[0], parse_mode: "HTML" });
@@ -242,28 +216,36 @@ export class Signal extends DurableObject {
   }
 
   async alarm() {
-    await this.ctx.storage.setAlarm(Date.now() + 1000); // sonraki saniye
+    await this.ctx.storage.setAlarm(Date.now() + 1000);
     try { await this.tick(); } catch (e) { console.log("tick hatasi", String(e)); }
   }
 
   async tick() {
     this.state ??= (await this.ctx.storage.get("state4")) || {};
-    await this.ozet(Date.now());
-    const { prices, ids } = await readPrices();
     const now = Date.now();
-    this.lastTick = now;
+    await this.ozet(now);
+
+    // Fiyat ve sembol ID'leri en fazla PRICE_MS aralikla cekilir
+    if (!this.prices || now - this.lastPriceAt >= PRICE_MS) {
+      const r = await readPrices();
+      this.prices = r.prices;
+      this.ids = r.ids;
+      this.lastPriceAt = now;
+      this.lastTick = now;
+    }
+    const prices = this.prices, ids = this.ids;
     let changed = false;
 
     for (const s of SYMBOLS) {
       const price = prices[s.name];
-      if (!price || !s.ema) continue; // sadece ema ayari olanlar sinyal verir
+      if (!price || !s.ema) continue;
       for (const tf of TFS) {
         const key = `${s.name}:${tf.name}`;
         const st = (this.state[key] ??= { bucket: null, trend: null, active: null });
         const bucket = Math.floor(now / 1000 / tf.sec);
         const ema = tf.ema || s.ema;
         const ayar = ema.join("/");
-        if (st.ayar !== ayar) Object.assign(st, { ayar, trend: null, bucket: null }); // EMA degisince yanlis sinyal gelmesin
+        if (st.ayar !== ayar) Object.assign(st, { ayar, trend: null, bucket: null });
         const a = st.active;
         if (a) {
           a.extreme = a.side === "Long" ? Math.max(a.extreme, price) : Math.min(a.extreme, price);
@@ -273,7 +255,6 @@ export class Signal extends DurableObject {
             if ((price - a.tp) * k >= 0) a.sonuc = "TP";
             else if ((a.sl - price) * k >= 0) a.sonuc = "SL";
           }
-          // Telegram limiti icin ayni mesaj en fazla 3 sn'de bir duzenlenir
           if (a.messageId && (a.highPnl > a.sentPnl || (a.sonuc && a.sonuc !== a.sentSonuc)) && now - a.lastEdit >= 3000) {
             a.lastEdit = now;
             const res = await tg(this.env, "editMessageText", { chat_id: chatId(this.env), message_id: a.messageId, text: msgText(a) });
@@ -281,36 +262,39 @@ export class Signal extends DurableObject {
           }
         }
 
-        if (st.bucket !== bucket) {
+        // Mum degismediyse ya da yeniden deneme beklemesi varsa API'ye gidilmez
+        if (st.bucket !== bucket && now >= (st.nextTry || 0)) {
           try {
             const e = await readEma(ids[s.name], tf, ema, now);
             let ok = true;
-            if (st.trend && e.side !== st.trend) {
-              const sig = { symbol: s.name, side: e.side, tf: tf.name, entry: price, t: now, extreme: price, highPnl: 0, sentPnl: 0, lastEdit: now, messageId: null, ...plan(e.side, price, findLevels(e.rows, price)) };
+            const trendOk = !TREND_FILTER || tf.name !== "1m" || this.state[`${s.name}:1h`]?.cur === e.side;
+            if (st.trend && e.side !== st.trend && trendOk) {
+              const sig = { symbol: s.name, side: e.side, tf: tf.name, entry: price, t: now, extreme: price, highPnl: 0, sentPnl: 0, lastEdit: now, messageId: null, ...plan(e.side, price) };
               const sent = await tg(this.env, "sendMessage", { chat_id: chatId(this.env), text: msgText(sig) });
               ok = sent.ok;
               this.state.hata = ok ? null : `${fmtTime(now)} ${sent.description}`;
               if (ok) {
                 sig.messageId = sent.result?.message_id || null;
-                const e0 = st.active; // kapanan islemi gecmise ekle (14 gun saklanir)
+                const e0 = st.active;
                 if (e0) this.state.gecmis = [...(this.state.gecmis || []), { t: e0.t, tf: e0.tf, side: e0.side, entry: e0.entry, extreme: e0.extreme, highPnl: e0.highPnl, kazandi: e0.sonuc ? e0.sonuc === "TP" : (price - e0.entry) * (e0.side === "Long" ? 1 : -1) > 0 }].filter((i) => now - i.t < 14 * GUN_MS);
                 st.active = sig;
               }
               changed = true;
             }
-            Object.assign(st, { fast: e.fast, slow: e.slow, n: e.n, lastT: e.lastT });
-            if (ok) st.trend = e.side; // gonderilemezse tekrar denenir
-            // son mum henuz gelmediyse dakikanin ilk 10 sn'sinde tekrar dene
-            if (ok && (e.fresh || now % (tf.sec * 1000) > 10000)) st.bucket = bucket;
+            Object.assign(st, { fast: e.fast, slow: e.slow, n: e.n, lastT: e.lastT, cur: e.side });
+            if (ok) st.trend = e.side;
+            const tamam = ok && (e.fresh || now % (tf.sec * 1000) > 10000);
+            if (tamam) { st.bucket = bucket; st.nextTry = 0; }
+            else st.nextTry = now + 3000; // son mum gecikirse 3 sn'de bir dene
             this.state.mumHatasi = null;
           } catch (e) {
+            st.nextTry = now + 3000;
             this.state.mumHatasi = `${fmtTime(now)} ${tf.name} ${e}`;
           }
         }
       }
     }
 
-    // Ucretsiz plan yazma siniri icin dakikada bir kaydet
     if (changed || now - this.lastSave >= 60000) {
       await this.ctx.storage.put("state4", this.state);
       this.lastSave = now;
@@ -339,7 +323,7 @@ export default {
       try {
         const { ids } = await readPrices();
         const s = SYMBOLS[0];
-        const { rows } = await readEma(ids[s.name], TFS[0], s.ema, Date.now());
+        const { rows } = await readEma(ids[s.name], TFS[1], s.ema, Date.now());
         const out = [`Son ${rows.length} mum (spread/komisyon yok)`, ...[[50, 160], [110, 160], [110, 260]].flatMap((ema) => [`\nEMA ${ema.join("/")}`, ...[0, 2, 3, 5, 8, 10].map((x) => backtest(rows, ema, x))])];
         return new Response(out.join("\n"), { headers: { "content-type": "text/plain; charset=utf-8" } });
       } catch (e) { return new Response(String(e), { status: 502 }); }
@@ -355,7 +339,7 @@ export default {
         const s = SYMBOLS[0];
         const q = new URL(req.url).searchParams.get("ema")?.split(",").map(Number);
         const ema = q?.length === 2 && q.every((n) => n > 1 && n <= 500) ? q : s.ema;
-        const { rows } = await readEma(ids[s.name], TFS[0], ema, Date.now());
+        const { rows } = await readEma(ids[s.name], TFS[1], ema, Date.now());
         return new Response(grafik(rows, ema), { headers: { "content-type": "text/html; charset=utf-8" } });
       } catch (e) { return new Response(String(e), { status: 502 }); }
     }
@@ -368,5 +352,5 @@ export default {
     catch (e) { return new Response("Baslatma hatasi: " + e, { status: 500 }); }
     return new Response("SIGNAL worker calisiyor. /test ve /telegram-test var.");
   },
-  async scheduled(event, env) { if (chatId(env)) await stub(env).start(); }, // durursa yeniden baslatir
+  async scheduled(event, env) { if (chatId(env)) await stub(env).start(); },
 };
