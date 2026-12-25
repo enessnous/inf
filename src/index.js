@@ -1,8 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 
 // Telegram ayarlari (bu dosyayi kimseyle paylasma)
-const BOT_TOKEN = "8990171649:AAHVp2HSon6QxfwRaCWFyGT2zcsIYjN3rkY";
-const CHAT_ID = "-1005864149791";
+const BOT_TOKEN = "9022801064:AAFL5BnDgree71ZPSr6vGw2X-5jENXF0mSU";
+const CHAT_ID = "-1005693069726";
 const token = (env) => env.TELEGRAM_BOT_TOKEN || BOT_TOKEN;
 const chatId = (env) => env.TELEGRAM_CHAT_ID || CHAT_ID;
 
